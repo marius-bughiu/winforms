@@ -49,7 +49,8 @@ jobs:
       - name: Record the immutable Windows Desktop build input
         shell: pwsh
         run: |
-          $version = '8.0.1160'
+          # Arcade stamps a dev suffix on the private, nonshipping transport.
+          $version = '8.0.1160-dev'
           $name = "Microsoft.Private.Winforms.$version.nupkg"
           $matches = @(Get-ChildItem artifacts/packages/Release -Recurse -File -Filter $name)
           if ($matches.Count -ne 1) { throw "Expected one $name." }
