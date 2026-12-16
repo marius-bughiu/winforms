@@ -31,13 +31,11 @@ jobs:
       - name: Build the matching WinForms transport
         shell: pwsh
         run: |
-          .\build.cmd -configuration Release -pack -projects pkg/Microsoft.Private.Winforms/Microsoft.Private.Winforms.csproj /p:PatchVersion=1160
+          .\build.cmd -configuration Release -pack /p:PatchVersion=1160
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the WinForms DataObject tests from this checkout
         shell: pwsh
         run: |
-          .\build.cmd -configuration Release -projects src/System.Windows.Forms/tests/UnitTests/System.Windows.Forms.Tests.csproj /p:PatchVersion=1160
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $test = @(Get-ChildItem artifacts/bin/System.Windows.Forms.Tests/Release -Recurse -File -Filter System.Windows.Forms.Tests.dll |
             Where-Object { $_.Directory.Name -eq 'net8.0-windows7.0' })
           if ($test.Count -ne 1) { throw 'Expected one .NET 8 WinForms test assembly.' }
