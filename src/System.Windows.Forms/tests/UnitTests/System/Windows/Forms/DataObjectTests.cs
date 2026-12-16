@@ -50,6 +50,21 @@ public class DataObjectTests
     };
 
     [Fact]
+    public void DataObject_GetFormats_ReturnsSnapshotAndPreservesConversionOrder()
+    {
+        DataObject dataObject = new();
+        dataObject.SetData(DataFormats.Text, autoConvert: true, "text");
+        dataObject.SetData("metadata", autoConvert: false, "value");
+
+        string[] formats = dataObject.GetFormats(autoConvert: true);
+        dataObject.SetData("extra", autoConvert: false, "added later");
+
+        Assert.Equal(new[] { DataFormats.StringFormat, DataFormats.UnicodeText, DataFormats.Text, "metadata" }, formats);
+        Assert.Equal(new[] { DataFormats.Text, "metadata", "extra" }, dataObject.GetFormats(autoConvert: false));
+        Assert.Equal("text", dataObject.GetData(DataFormats.UnicodeText, autoConvert: true));
+    }
+
+    [Fact]
     public void DataObject_ContainsAudio_InvokeDefault_ReturnsFalse()
     {
         var dataObject = new DataObject();
