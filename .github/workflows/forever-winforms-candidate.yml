@@ -1,0 +1,91 @@
+name: Build Forever CLR WinForms candidate
+on:
+  pull_request:
+    branches: [release/8.0]
+    paths:
+      - src/System.Windows.Forms/**
+      - pkg/Microsoft.Private.Winforms/**
+      - .github/workflows/forever-winforms-candidate.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  winforms:
+    if: github.repository == 'marius-bughiu/winforms' && (github.event.pull_request.head.repo.full_name == github.repository || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/8.0'))
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.131
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+        with:
+          vs-version: '[17.0,18.0)'
+      - name: Build the matching WinForms transport
+        shell: pwsh
+        run: |
+          .\build.cmd -configuration Release -ci -pack /p:DotNetUseShippingVersions=true /p:OfficialBuildId=20261216.1 /p:ForeverWinFormsTransportVersion=8.0.1160-dev
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify the WinForms DataObject tests from this checkout
+        shell: pwsh
+        run: |
+          $test = @(Get-ChildItem artifacts/bin/System.Windows.Forms.Tests/Release -Recurse -File -Filter System.Windows.Forms.Tests.dll |
+            Where-Object { $_.Directory.Name -eq 'net8.0-windows7.0' })
+          if ($test.Count -ne 1) { throw 'Expected one .NET 8 WinForms test assembly.' }
+          $results = Join-Path $env:RUNNER_TEMP 'winforms-results'
+          dotnet vstest $test[0].FullName '--TestCaseFilter:FullyQualifiedName~DataObjectTests' "--ResultsDirectory:$results" '--Logger:trx;LogFileName=clipboard.trx'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          [xml]$result = Get-Content -Raw (Join-Path $results 'clipboard.trx')
+          $focus = @($result.SelectNodes("//*[local-name()='UnitTestResult']") |
+            Where-Object { $_.testName -like '*DataObject_GetFormats_ReturnsSnapshotAndPreservesConversionOrder*' })
+          if ($focus.Count -ne 1 -or $focus[0].outcome -ne 'Passed') { throw 'The focused clipboard check did not pass.' }
+      - name: Record the immutable Windows Desktop build input
+        shell: pwsh
+        run: |
+          # The internal package version is independent of the preserved .NET 8 assembly versions.
+          $version = '8.0.1160-dev'
+          $name = "Microsoft.Private.Winforms.$version.nupkg"
+          $matches = @(Get-ChildItem artifacts/packages/Release -Recurse -File -Filter $name)
+          if ($matches.Count -ne 1) { throw "Expected one $name." }
+          $package = $matches[0]
+          $assemblyPath = Join-Path $env:RUNNER_TEMP 'candidate-System.Windows.Forms.dll'
+          $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+          try {
+            $entry = $archive.GetEntry('lib/net8.0/System.Windows.Forms.dll')
+            if (-not $entry) { throw 'The WinForms transport has no .NET 8 implementation assembly.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $assemblyPath, $true)
+          } finally { $archive.Dispose() }
+          $identity = [Reflection.AssemblyName]::GetAssemblyName($assemblyPath)
+          $token = [Convert]::ToHexString($identity.GetPublicKeyToken())
+          $fileVersion = [version][Diagnostics.FileVersionInfo]::GetVersionInfo($assemblyPath).FileVersion
+          if ($identity.Version -ne [version]'8.0.0.0' -or $token -ne 'B77A5C561934E089') {
+            throw 'The WinForms transport changed the upstream CLR binding identity.'
+          }
+          if ($fileVersion.Major -ne 8 -or $fileVersion -le [version]'8.0.3426.52208') {
+            throw "Unexpected Windows servicing file version: $fileVersion."
+          }
+          $destination = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/winforms-input").FullName
+          Copy-Item -LiteralPath $package.FullName -Destination $destination
+          @{
+            repository = $env:GITHUB_REPOSITORY
+            source_commit = (git rev-parse HEAD)
+            version = $version
+            assembly_version = $identity.Version.ToString()
+            file_version = $fileVersion.ToString()
+            file = $name
+            sha256 = (Get-FileHash -LiteralPath $package.FullName).Hash.ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $destination 'receipt.json')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: winforms-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/winforms-input
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

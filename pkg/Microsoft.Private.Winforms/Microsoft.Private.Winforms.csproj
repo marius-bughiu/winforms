@@ -25,6 +25,7 @@
   <PropertyGroup>
     <IsPackable>true</IsPackable>
     <IsShipping>false</IsShipping>
+    <PackageVersion Condition="'$(ForeverWinFormsTransportVersion)' != ''">$(ForeverWinFormsTransportVersion)</PackageVersion>
   </PropertyGroup>
 
   <PropertyGroup>

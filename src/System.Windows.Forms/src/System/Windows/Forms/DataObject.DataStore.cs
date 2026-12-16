@@ -26,6 +26,9 @@ public partial class DataObject
 
         private readonly Dictionary<string, DataStoreEntry> _data = new(BackCompatibleStringComparer.Default);
 
+        // Protect dictionary state only. Validation, conversion and other callouts run outside this gate.
+        private readonly object _syncRoot = new();
+
         public DataStore()
         {
             CompModSwitches.DataObject.TraceVerbose("DataStore: Constructed DataStore");
@@ -40,7 +43,7 @@ public partial class DataObject
             }
 
             object? baseVar = null;
-            if (_data.TryGetValue(format, out DataStoreEntry? dse))
+            if (TryGetEntry(format, out DataStoreEntry? dse))
             {
                 baseVar = dse.Data;
             }
@@ -58,7 +61,7 @@ public partial class DataObject
                     {
                         if (!format.Equals(mappedFormats[i]))
                         {
-                            if (_data.TryGetValue(mappedFormats[i], out DataStoreEntry? found))
+                            if (TryGetEntry(mappedFormats[i], out DataStoreEntry? found))
                             {
                                 baseVar = found.Data;
                             }
@@ -83,6 +86,14 @@ public partial class DataObject
             }
         }
 
+        private bool TryGetEntry(string format, [NotNullWhen(true)] out DataStoreEntry? entry)
+        {
+            lock (_syncRoot)
+            {
+                return _data.TryGetValue(format, out entry);
+            }
+        }
+
         public virtual object? GetData(string format)
         {
             CompModSwitches.DataObject.TraceVerbose($"DataStore: GetData: {format}");
@@ -96,6 +107,15 @@ public partial class DataObject
         }
 
         public virtual void SetData(string format, bool autoConvert, object? data)
+        {
+            DataStoreEntry entry = CreateEntry(ref format, autoConvert, data);
+            lock (_syncRoot)
+            {
+                _data[format] = entry;
+            }
+        }
+
+        private static DataStoreEntry CreateEntry(ref string format, bool autoConvert, object? data)
         {
             CompModSwitches.DataObject.TraceVerbose($"DataStore: SetData: {format}, {autoConvert}, {data?.ToString() ?? "(null)"}");
             if (string.IsNullOrWhiteSpace(format))
@@ -120,7 +140,7 @@ public partial class DataObject
                 }
             }
 
-            _data[format] = new DataStoreEntry(data, autoConvert);
+            return new DataStoreEntry(data, autoConvert);
         }
 
         public virtual void SetData(string format, object? data)
@@ -142,10 +162,18 @@ public partial class DataObject
             CompModSwitches.DataObject.TraceVerbose($"DataStore: SetData: {data?.ToString() ?? "(null)"}");
             ArgumentNullException.ThrowIfNull(data);
 
-            if (data is ISerializable
-                && !_data.ContainsKey(DataFormats.Serializable))
+            if (data is ISerializable && !GetDataPresent(DataFormats.Serializable, autoConvert: false))
             {
-                SetData(DataFormats.Serializable, data);
+                string format = DataFormats.Serializable;
+                DataStoreEntry entry = CreateEntry(ref format, autoConvert: true, data);
+                lock (_syncRoot)
+                {
+                    // Validation and tracing can reenter this store before the first entry is published.
+                    if (!_data.ContainsKey(DataFormats.Serializable))
+                    {
+                        _data[format] = entry;
+                    }
+                }
             }
 
             SetData(data.GetType(), data);
@@ -167,8 +195,10 @@ public partial class DataObject
 
             if (!autoConvert)
             {
-                Debug.Assert(_data is not null, "data must be non-null");
-                return _data.ContainsKey(format);
+                lock (_syncRoot)
+                {
+                    return _data.ContainsKey(format);
+                }
             }
             else
             {
@@ -199,42 +229,38 @@ public partial class DataObject
         public virtual string[] GetFormats(bool autoConvert)
         {
             CompModSwitches.DataObject.TraceVerbose($"DataStore: GetFormats: {autoConvert}");
-            Debug.Assert(_data is not null, "data collection can't be null");
-            Debug.Assert(_data.Keys is not null, "data Keys collection can't be null");
-
-            string[] baseVar = new string[_data.Keys.Count];
-            _data.Keys.CopyTo(baseVar, 0);
-            Debug.Assert(baseVar is not null, "Collections should never return NULL arrays!!!");
-            if (autoConvert)
+            KeyValuePair<string, DataStoreEntry>[] entries;
+            lock (_syncRoot)
             {
-                CompModSwitches.DataObject.TraceVerbose("DataStore: applying autoConvert");
-
-                // Since we are only adding elements to the HashSet, the order will be preserved.
-                int baseVarLength = baseVar.Length;
-                HashSet<string> distinctFormats = new HashSet<string>(baseVarLength);
-                for (int i = 0; i < baseVarLength; i++)
+                if (!autoConvert)
                 {
-                    Debug.Assert(_data[baseVar[i]] is not null, $"Null item in data collection with key '{baseVar[i]}'");
-                    if (_data[baseVar[i]]!.AutoConvert)
-                    {
-                        string[] cur = GetMappedFormats(baseVar[i])!;
-                        Debug.Assert(cur is not null, $"GetMappedFormats returned null for '{baseVar[i]}'");
-                        for (int j = 0; j < cur.Length; j++)
-                        {
-                            distinctFormats.Add(cur[j]);
-                        }
-                    }
-                    else
-                    {
-                        distinctFormats.Add(baseVar[i]);
-                    }
+                    string[] definedFormats = new string[_data.Count];
+                    _data.Keys.CopyTo(definedFormats, 0);
+                    return definedFormats;
                 }
 
-                baseVar = distinctFormats.ToArray();
+                entries = new KeyValuePair<string, DataStoreEntry>[_data.Count];
+                ((ICollection<KeyValuePair<string, DataStoreEntry>>)_data).CopyTo(entries, 0);
             }
 
-            CompModSwitches.DataObject.TraceVerbose($"DataStore: returning {baseVar.Length} formats from GetFormats");
-            return baseVar;
+            // Since we are only adding elements to the HashSet, the order will be preserved.
+            HashSet<string> distinctFormats = new(entries.Length);
+            foreach (KeyValuePair<string, DataStoreEntry> entry in entries)
+            {
+                if (entry.Value.AutoConvert)
+                {
+                    foreach (string format in GetMappedFormats(entry.Key)!)
+                    {
+                        distinctFormats.Add(format);
+                    }
+                }
+                else
+                {
+                    distinctFormats.Add(entry.Key);
+                }
+            }
+
+            return distinctFormats.ToArray();
         }
 
         public virtual string[] GetFormats()
