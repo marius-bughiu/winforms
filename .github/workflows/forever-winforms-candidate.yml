@@ -31,7 +31,7 @@ jobs:
       - name: Build the matching WinForms transport
         shell: pwsh
         run: |
-          .\build.cmd -configuration Release -pack /p:PatchVersion=1160
+          .\build.cmd -configuration Release -ci -pack /p:DotNetUseShippingVersions=true /p:OfficialBuildId=20261216.1 /p:ForeverWinFormsTransportVersion=8.0.1160-dev
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify the WinForms DataObject tests from this checkout
         shell: pwsh
@@ -49,18 +49,36 @@ jobs:
       - name: Record the immutable Windows Desktop build input
         shell: pwsh
         run: |
-          # Arcade stamps a dev suffix on the private, nonshipping transport.
+          # The internal package version is independent of the preserved .NET 8 assembly versions.
           $version = '8.0.1160-dev'
           $name = "Microsoft.Private.Winforms.$version.nupkg"
           $matches = @(Get-ChildItem artifacts/packages/Release -Recurse -File -Filter $name)
           if ($matches.Count -ne 1) { throw "Expected one $name." }
           $package = $matches[0]
+          $assemblyPath = Join-Path $env:RUNNER_TEMP 'candidate-System.Windows.Forms.dll'
+          $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)
+          try {
+            $entry = $archive.GetEntry('lib/net8.0/System.Windows.Forms.dll')
+            if (-not $entry) { throw 'The WinForms transport has no .NET 8 implementation assembly.' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $assemblyPath, $true)
+          } finally { $archive.Dispose() }
+          $identity = [Reflection.AssemblyName]::GetAssemblyName($assemblyPath)
+          $token = [Convert]::ToHexString($identity.GetPublicKeyToken())
+          $fileVersion = [version][Diagnostics.FileVersionInfo]::GetVersionInfo($assemblyPath).FileVersion
+          if ($identity.Version -ne [version]'8.0.0.0' -or $token -ne 'B77A5C561934E089') {
+            throw 'The WinForms transport changed the upstream CLR binding identity.'
+          }
+          if ($fileVersion.Major -ne 8 -or $fileVersion -le [version]'8.0.3426.52208') {
+            throw "Unexpected Windows servicing file version: $fileVersion."
+          }
           $destination = (New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/winforms-input").FullName
           Copy-Item -LiteralPath $package.FullName -Destination $destination
           @{
             repository = $env:GITHUB_REPOSITORY
             source_commit = (git rev-parse HEAD)
             version = $version
+            assembly_version = $identity.Version.ToString()
+            file_version = $fileVersion.ToString()
             file = $name
             sha256 = (Get-FileHash -LiteralPath $package.FullName).Hash.ToLowerInvariant()
           } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $destination 'receipt.json')
